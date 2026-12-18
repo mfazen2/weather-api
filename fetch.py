@@ -137,6 +137,11 @@ class S3FetchJob:
             )
         self._started_utc = datetime.now(timezone.utc)
 
+        if self._cancelled.is_set():
+            self._status = FetchStatus.CANCELLED
+            self._finished_utc = datetime.now(timezone.utc)
+            return self.result()
+
         try:
             self._status = FetchStatus.DISCOVERING
             references = self.discover()
