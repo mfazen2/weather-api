@@ -12,10 +12,14 @@ from fetch import (
     utc_calendar_days,
 )
 from services import (
+    IpLocationResolver,
     LocationLookupError,
+    MapSpec,
+    RadarRenderer,
     StationLocator,
     ZipCodeResolver,
     haversine_km,
+    make_map_spec,
 )
 
 
@@ -96,6 +100,79 @@ class ZipCodeResolverTests(unittest.TestCase):
             resolver.resolve("61801")
 
 
+class SequenceOpener:
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.calls = []
+
+    def __call__(self, request, timeout=None):
+        self.calls.append((request.full_url, timeout))
+        response = self.responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+
+class IpLocationResolverTests(unittest.TestCase):
+    def test_resolves_and_caches_zip(self):
+        opener = SequenceOpener(
+            [FakeResponse({"success": True, "postal": "47401"})]
+        )
+        resolver = IpLocationResolver(opener=opener)
+        self.assertEqual(resolver.resolve_zip(), "47401")
+        self.assertEqual(resolver.resolve_zip(), "47401")
+        self.assertEqual(len(opener.calls), 1)
+
+    def test_normalizes_zip_plus_four(self):
+        opener = SequenceOpener(
+            [FakeResponse({"postal": "61801-1234"})]
+        )
+        resolver = IpLocationResolver(opener=opener)
+        self.assertEqual(resolver.resolve_zip(), "61801")
+
+    def test_falls_back_to_second_endpoint(self):
+        opener = SequenceOpener(
+            [
+                FakeResponse({"success": False, "message": "reserved range"}),
+                FakeResponse({"postal": "47401"}),
+            ]
+        )
+        resolver = IpLocationResolver(
+            endpoints=("https://first.test/", "https://second.test/"),
+            opener=opener,
+        )
+        self.assertEqual(resolver.resolve_zip(), "47401")
+        self.assertEqual(
+            [call[0] for call in opener.calls],
+            ["https://first.test/", "https://second.test/"],
+        )
+
+    def test_rejects_non_us_postal_code(self):
+        opener = SequenceOpener(
+            [
+                FakeResponse({"postal": "SW1A 1AA"}),
+                FakeResponse({"postal": ""}),
+            ]
+        )
+        resolver = IpLocationResolver(
+            endpoints=("https://first.test/", "https://second.test/"),
+            opener=opener,
+        )
+        with self.assertRaises(LocationLookupError):
+            resolver.resolve_zip()
+
+    def test_network_errors_fall_through_to_failure(self):
+        opener = SequenceOpener(
+            [URLError("offline"), URLError("still offline")]
+        )
+        resolver = IpLocationResolver(
+            endpoints=("https://first.test/", "https://second.test/"),
+            opener=opener,
+        )
+        with self.assertRaises(LocationLookupError):
+            resolver.resolve_zip()
+
+
 class StationLocatorTests(unittest.TestCase):
     def setUp(self):
         self.locator = StationLocator(
@@ -144,6 +221,143 @@ class StationLocatorTests(unittest.TestCase):
             self.locator.nearest(91.0, 0.0)
         with self.assertRaises(ValueError):
             self.locator.nearest(0.0, 181.0)
+
+    def test_get_by_station_id(self):
+        station = self.locator.get("kind")
+        self.assertEqual(station.station, "KIND")
+        self.assertAlmostEqual(station.latitude, 39.735)
+        with self.assertRaises(KeyError):
+            self.locator.get("KZZZ")
+
+
+class MapSpecTests(unittest.TestCase):
+    def test_spec_is_centered_and_spans_ground_distance(self):
+        spec = make_map_spec("kind", 39.1401, -86.5083, radius_km=200.0)
+        self.assertEqual(spec.station, "KIND")
+        self.assertLess(spec.min_lat, spec.latitude)
+        self.assertGreater(spec.max_lat, spec.latitude)
+        self.assertLess(spec.min_lon, spec.longitude)
+        self.assertGreater(spec.max_lon, spec.longitude)
+        # Longitude degrees are smaller near 39N, so the span is wider.
+        self.assertGreater(
+            spec.max_lon - spec.min_lon,
+            spec.max_lat - spec.min_lat,
+        )
+        self.assertAlmostEqual(
+            (spec.min_lat + spec.max_lat) / 2,
+            spec.latitude,
+        )
+        self.assertAlmostEqual(
+            (spec.min_lon + spec.max_lon) / 2,
+            spec.longitude,
+        )
+
+    def test_spec_validates_inputs(self):
+        with self.assertRaises(ValueError):
+            make_map_spec("KIND", 39.0, -86.0, radius_km=0)
+        with self.assertRaises(ValueError):
+            make_map_spec("KIND", 95.0, -86.0)
+        with self.assertRaises(ValueError):
+            make_map_spec("KIND", 39.0, -200.0)
+
+    def test_base_and_detail_maps_are_cached_after_first_render(self):
+        class StubRenderer:
+            def __init__(self):
+                self.calls = 0
+                self.detail_calls = 0
+
+            def render_base_map(self, spec, output_path):
+                self.calls += 1
+                output_path.parent.mkdir(parents=True, exist_ok=True)
+                output_path.write_bytes(b"static-map")
+                return output_path
+
+            def render_detail_map(self, spec, output_path):
+                self.detail_calls += 1
+                output_path.parent.mkdir(parents=True, exist_ok=True)
+                output_path.write_bytes(b"detail-map")
+                return output_path
+
+        from services import RadarService
+
+        stub = StubRenderer()
+        with tempfile.TemporaryDirectory() as tmp:
+            service = RadarService(
+                cache_dir=Path(tmp),
+                fetcher=object(),
+                station_locator=StationLocator(
+                    {"KIND": {"lat": 39.735, "lon": -86.282}}
+                ),
+                renderer=stub,
+            )
+            spec = service.map_spec_for_station("KIND")
+            self.assertIsInstance(spec, MapSpec)
+            self.assertEqual(spec.station, "KIND")
+            first = service.render_base_map(spec)
+            second = service.render_base_map(spec)
+            self.assertEqual(first, second)
+            self.assertTrue(first.is_file())
+            self.assertEqual(stub.calls, 1)
+
+            detail_first = service.render_detail_map(spec)
+            detail_second = service.render_detail_map(spec)
+            self.assertEqual(detail_first, detail_second)
+            self.assertTrue(detail_first.is_file())
+            self.assertEqual(stub.detail_calls, 1)
+
+    def test_render_scan_reuses_cached_frame_png(self):
+        from services import RadarService
+
+        class StubRenderer:
+            def __init__(self):
+                self.render_calls = 0
+
+            def render(
+                self,
+                scan_path,
+                *,
+                output_path=None,
+                field="reflectivity",
+                sweep=0,
+                map_spec=None,
+            ):
+                self.render_calls += 1
+                output = Path(output_path)
+                output.parent.mkdir(parents=True, exist_ok=True)
+                output.write_bytes(b"frame")
+                return output
+
+        with tempfile.TemporaryDirectory() as tmp:
+            scan_path = Path(tmp) / "KIND20260927_140000_V06"
+            scan_path.write_bytes(b"scan")
+            stub = StubRenderer()
+            service = RadarService(
+                cache_dir=Path(tmp) / "cache",
+                fetcher=object(),
+                station_locator=StationLocator(
+                    {"KIND": {"lat": 39.735, "lon": -86.282}}
+                ),
+                renderer=stub,
+            )
+            spec = service.map_spec_for_station("KIND")
+            first = service.render_scan(scan_path, map_spec=spec)
+            second = service.render_scan(scan_path, map_spec=spec)
+            self.assertEqual(first, second)
+            self.assertTrue(first.is_file())
+            self.assertEqual(stub.render_calls, 1)
+
+    def test_map_extent_matches_radar_overlay_render_settings(self):
+        from services import (
+            MAP_IMAGE_SIZE_PX,
+            MAP_RENDER_DPI,
+            RADAR_IMAGE_SIZE_PX,
+            RADAR_RENDER_DPI,
+        )
+
+        self.assertEqual(MAP_IMAGE_SIZE_PX, 3072)
+        self.assertEqual(MAP_RENDER_DPI, 200)
+        self.assertEqual(RADAR_IMAGE_SIZE_PX, 1024)
+        self.assertEqual(RADAR_RENDER_DPI, 100)
 
 
 class FetchRequestTests(unittest.TestCase):
@@ -230,6 +444,21 @@ class RadarServiceTests(unittest.TestCase):
             self.assertEqual(request.station, "KILX")
             self.assertEqual(request.start_utc, start)
             self.assertEqual(request.end_utc, end)
+
+    def test_infer_zip_delegates_to_ip_resolver(self):
+        from services import RadarService
+
+        class StubIpResolver:
+            def resolve_zip(self):
+                return "47401"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            service = RadarService(
+                cache_dir=Path(tmp),
+                fetcher=object(),
+                ip_resolver=StubIpResolver(),
+            )
+            self.assertEqual(service.infer_zip(), "47401")
 
 
 if __name__ == "__main__":

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from threading import Event, Lock, Thread
+from threading import Event, Lock, RLock, Thread
 from typing import Any, Callable
 
 from fetch import (
+    DEFAULT_MAX_WORKERS,
+    DownloadedScan,
     FetchRequest,
     FetchResult,
     FetchStatus,
@@ -19,6 +21,7 @@ class FetchProgress:
     completed: int = 0
     total: int = 0
     source_uri: str | None = None
+    scan: DownloadedScan | None = None
 
 
 ProgressCallback = Callable[[FetchProgress], None]
@@ -34,9 +37,11 @@ class _ObservableFetchJob(S3FetchJob):
         fetcher: Any,
         request: FetchRequest,
         on_progress: ProgressCallback | None,
+        max_workers: int = DEFAULT_MAX_WORKERS,
     ) -> None:
-        super().__init__(fetcher, request)
+        super().__init__(fetcher, request, max_workers=max_workers)
         self._on_progress = on_progress
+        self._progress_lock = RLock()
         self._total = 0
         self._completed = 0
 
@@ -46,18 +51,20 @@ class _ObservableFetchJob(S3FetchJob):
         message: str,
         *,
         source_uri: str | None = None,
+        scan: DownloadedScan | None = None,
     ) -> None:
         if self._on_progress is None:
             return
-        self._on_progress(
-            FetchProgress(
+        with self._progress_lock:
+            event = FetchProgress(
                 stage=stage,
                 message=message,
                 completed=self._completed,
                 total=self._total,
                 source_uri=source_uri,
+                scan=scan,
             )
-        )
+            self._on_progress(event)
 
     def discover(self):
         self._report(
@@ -65,7 +72,8 @@ class _ObservableFetchJob(S3FetchJob):
             f"Searching for {self._request.station} scans...",
         )
         references = super().discover()
-        self._total = len(references)
+        with self._progress_lock:
+            self._total = len(references)
         self._report(
             "discovered",
             f"Found {self._total} scan(s).",
@@ -73,11 +81,12 @@ class _ObservableFetchJob(S3FetchJob):
         return references
 
     def download(self, reference):
-        self._report(
-            "downloading",
-            f"Downloading scan {self._completed + 1} of {self._total}...",
-            source_uri=reference.source_uri,
-        )
+        with self._progress_lock:
+            self._report(
+                "downloading",
+                f"Downloading scan {self._completed + 1} of {self._total}...",
+                source_uri=reference.source_uri,
+            )
         try:
             scan = super().download(reference)
         except Exception:
@@ -88,12 +97,14 @@ class _ObservableFetchJob(S3FetchJob):
             )
             raise
 
-        self._completed += 1
-        self._report(
-            "downloaded",
-            f"Downloaded scan {self._completed} of {self._total}.",
-            source_uri=reference.source_uri,
-        )
+        with self._progress_lock:
+            self._completed += 1
+            self._report(
+                "downloaded",
+                f"Downloaded scan {self._completed} of {self._total}.",
+                source_uri=reference.source_uri,
+                scan=scan,
+            )
         return scan
 
 
@@ -111,6 +122,7 @@ class FetchWorker:
         on_error: ErrorCallback | None = None,
         job_factory: Callable[[Any, FetchRequest, ProgressCallback | None], S3FetchJob]
         | None = None,
+        max_workers: int = DEFAULT_MAX_WORKERS,
     ) -> None:
         if (request is None) == (request_factory is None):
             raise ValueError(
@@ -123,7 +135,8 @@ class FetchWorker:
         self._on_progress = on_progress
         self._on_finished = on_finished
         self._on_error = on_error
-        self._job_factory = job_factory or _ObservableFetchJob
+        self._job_factory = job_factory
+        self._max_workers = max(1, int(max_workers))
 
         self._lock = Lock()
         self._cancelled = Event()
@@ -205,7 +218,19 @@ class FetchWorker:
                 assert self._request is not None
                 request = self._request
 
-            job = self._job_factory(self._fetcher, request, self._on_progress)
+            if self._job_factory is None:
+                job = _ObservableFetchJob(
+                    self._fetcher,
+                    request,
+                    self._on_progress,
+                    max_workers=self._max_workers,
+                )
+            else:
+                job = self._job_factory(
+                    self._fetcher,
+                    request,
+                    self._on_progress,
+                )
             with self._lock:
                 self._job = job
             if self._cancelled.is_set():

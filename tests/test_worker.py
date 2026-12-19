@@ -106,6 +106,9 @@ class FetchWorkerTests(unittest.TestCase):
         ]
         self.assertEqual(downloaded_events[-1].completed, 3)
         self.assertEqual(downloaded_events[-1].total, 3)
+        self.assertTrue(
+            all(event.scan is not None for event in downloaded_events)
+        )
 
     def test_partial_failure(self):
         failing_key = self.references[1].s3_key
@@ -138,6 +141,7 @@ class FetchWorkerTests(unittest.TestCase):
             fetcher,
             make_request(),
             on_progress=on_progress,
+            max_workers=1,
         )
         holder["worker"] = worker
         worker.start()
